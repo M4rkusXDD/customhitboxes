@@ -87,7 +87,7 @@ jobs:
           modmenu_version=17.0.0
 
           # Mod metadata
-          mod_version=1.0.3
+          mod_version=1.0.4
           maven_group=com.hitboxcustomizer
           archives_base_name=hitbox-customizer-mc1.21.11
           HB_EOF
@@ -701,7 +701,7 @@ jobs:
               public boolean enabled = true;
               // Use a themed color for every entity (creeper green, enderman purple, ...).
               public boolean presetColors = false;
-              // Force every hitbox to one color. Wins over everything else.
+              // One color for every hitbox that has no custom color of its own.
               public boolean globalColorEnabled = false;
               public int globalColor = 0xFFFFFF;
               // Color while the crosshair is on the entity. Applies to every entity.
@@ -785,14 +785,14 @@ jobs:
                   return s == null || s.mode == null ? Mode.DEFAULT : s.mode;
               }
 
-              /** Priority: global override, then the entity's own color, then preset, then vanilla white. */
+              /** Priority: the entity's own custom color, then the override-all color, then themed, then vanilla white. */
               public int colorFor(String id) {
-                  if (globalColorEnabled) {
-                      return globalColor & 0xFFFFFF;
-                  }
                   EntitySettings s = entities.get(id);
                   if (s != null && s.useCustomColor) {
                       return s.color & 0xFFFFFF;
+                  }
+                  if (globalColorEnabled) {
+                      return globalColor & 0xFFFFFF;
                   }
                   if (presetColors) {
                       return EntityColors.forId(id);
@@ -801,12 +801,12 @@ jobs:
               }
 
               public String colorSource(String id) {
-                  if (globalColorEnabled) {
-                      return "Override-all color";
-                  }
                   EntitySettings s = entities.get(id);
                   if (s != null && s.useCustomColor) {
                       return "Custom color";
+                  }
+                  if (globalColorEnabled) {
+                      return "Override-all color";
                   }
                   if (presetColors) {
                       return "Themed color";
