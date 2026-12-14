@@ -86,7 +86,7 @@ jobs:
           modmenu_version=17.0.0
 
           # Mod metadata
-          mod_version=1.0.2
+          mod_version=1.0.3
           maven_group=com.hitboxcustomizer
           archives_base_name=hitbox-customizer-mc1.21.11
           HB_EOF
@@ -298,6 +298,9 @@ jobs:
 
               /** Colors that actually appear on the entity, used as recommended swatches. */
               public static int[] palette(String id) {
+                  if (id.startsWith("player:")) {
+                      id = "minecraft:player";
+                  }
                   int colon = id.indexOf(':');
                   String namespace = colon >= 0 ? id.substring(0, colon) : "minecraft";
                   String path = colon >= 0 ? id.substring(colon + 1) : id;
@@ -323,6 +326,9 @@ jobs:
               }
 
               public static int forId(String id) {
+                  if (id.startsWith("player:")) {
+                      id = "minecraft:player";
+                  }
                   int colon = id.indexOf(':');
                   String namespace = colon >= 0 ? id.substring(0, colon) : "minecraft";
                   String path = colon >= 0 ? id.substring(colon + 1) : id;
@@ -397,6 +403,7 @@ jobs:
           import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
           import net.minecraft.client.option.KeyBinding;
           import net.minecraft.client.util.InputUtil;
+          import net.minecraft.text.Text;
           import net.minecraft.util.Identifier;
           import org.lwjgl.glfw.GLFW;
 
@@ -408,6 +415,8 @@ jobs:
 
               private static KeyBinding openMenuKey;
               private static KeyBinding toggleHitboxesKey;
+              // Ten unbound keys. Preset N is switched by "Switch to preset hotkey N" in Options > Controls.
+              private static final KeyBinding[] presetKeys = new KeyBinding[HitboxConfig.MAX_PRESETS];
 
               @Override
               public void onInitializeClient() {
@@ -421,7 +430,20 @@ jobs:
                   toggleHitboxesKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
                       "key.hitboxcustomizer.toggle_hitboxes", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_UNKNOWN, CATEGORY));
 
+                  for (int i = 0; i < presetKeys.length; i++) {
+                      presetKeys[i] = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                          "key.hitboxcustomizer.preset_" + (i + 1), InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_UNKNOWN, CATEGORY));
+                  }
+
                   ClientTickEvents.END_CLIENT_TICK.register(client -> {
+                      for (int i = 0; i < presetKeys.length; i++) {
+                          while (presetKeys[i].wasPressed()) {
+                              String name = HitboxConfig.selectBySlot(i + 1);
+                              if (name != null && client.player != null) {
+                                  client.player.sendMessage(Text.literal("Hitbox preset: " + name), true);
+                              }
+                          }
+                      }
                       while (openMenuKey.wasPressed()) {
                           if (client.currentScreen == null) {
                               client.setScreen(new HitboxMenuScreen(null));
@@ -504,8 +526,16 @@ jobs:
                   render(frustum, camX, camY, camZ, tickProgress);
               }
 
-              public static String idOf(Entity entity) {
-                  return ID_CACHE.computeIfAbsent(entity.getType(), t -> Registries.ENTITY_TYPE.getId(t).toString());
+              /** Settings key for an entity: its type id, or "player:name" for a player added by username. */
+              public static String idOf(Entity entity, HitboxConfig cfg) {
+                  String typeId = ID_CACHE.computeIfAbsent(entity.getType(), t -> Registries.ENTITY_TYPE.getId(t).toString());
+                  if (HitboxConfig.PLAYER_ID.equals(typeId) && !cfg.customPlayers.isEmpty()) {
+                      String custom = cfg.customPlayerKey(entity.getName().getString());
+                      if (custom != null) {
+                          return custom;
+                      }
+                  }
+                  return typeId;
               }
 
               private static void render(Frustum frustum, double camX, double camY, double camZ, float tickProgress) {
@@ -523,7 +553,14 @@ jobs:
                           continue;
                       }
 
-                      String id = idOf(entity);
+                      if (cfg.maxDistance < HitboxConfig.UNLIMITED_DISTANCE) {
+                          double limit = cfg.maxDistance;
+                          if (entity.squaredDistanceTo(camX, camY, camZ) > limit * limit) {
+                              continue;
+                          }
+                      }
+
+                      String id = idOf(entity, cfg);
                       boolean show = switch (cfg.modeFor(id)) {
                           case ALWAYS -> true;
                           case NEVER -> false;
@@ -542,7 +579,8 @@ jobs:
 
                       boolean hit = entity instanceof LivingEntity living && living.hurtTime > 0;
                       boolean targeted = entity == mc.targetedEntity;
-                      int argb = 0xFF000000 | cfg.finalColor(id, hit, targeted);
+                      boolean blocking = entity instanceof LivingEntity shielded && shielded.isBlocking();
+                      int argb = 0xFF000000 | cfg.finalColor(id, hit, targeted, blocking);
                       float width = cfg.thicknessFor(id);
                       DrawStyle style = width > 0f ? DrawStyle.stroked(argb, width) : DrawStyle.stroked(argb);
                       GizmoDrawing.box(box, style);
@@ -579,15 +617,25 @@ jobs:
 
           import com.google.gson.Gson;
           import com.google.gson.GsonBuilder;
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
           import com.hitboxcustomizer.EntityColors;
           import net.fabricmc.loader.api.FabricLoader;
 
           import java.io.Reader;
           import java.nio.file.Files;
           import java.nio.file.Path;
+          import java.util.ArrayList;
           import java.util.HashMap;
+          import java.util.List;
+          import java.util.Locale;
           import java.util.Map;
 
+          /**
+           * All settings of one preset. The object returned by {@link #get()} is always the settings of the
+           * active preset, and it stays the same object when presets are switched.
+           */
           public class HitboxConfig {
 
               public enum Mode {
@@ -615,26 +663,37 @@ jobs:
                   public boolean useCustomColor = false;
                   public int color = 0xFFFFFF;
                   public Mode mode = Mode.DEFAULT;
-                  // Line thickness. 0 means vanilla's default.
+                  // Line width. 0 means vanilla's default.
                   public float thickness = 0f;
                   // Per-entity colors for the targeted and on-hit states. null means use the global color.
-                  // Player only: show the hitbox only while gliding with an elytra and/or swimming.
-                  // Player only: use the player's own targeted / on-hit colors (otherwise the global ones apply).
-                  public boolean targetOn = false;
-                  public boolean hitOn = false;
-                  // Player only: never draw the local player's own hitbox.
-                  public boolean onlyOtherPlayers = false;
-                  public boolean onlyElytra = false;
-                  public boolean onlySwimming = false;
                   public Integer targetColor = null;
                   public Integer hitColor = null;
+                  // Player screens only: use their own targeted / on-hit / shield colors.
+                  public boolean targetOn = false;
+                  public boolean hitOn = false;
+                  public boolean shieldOn = false;
+                  public Integer shieldColor = null;
+                  // Player screens only: show the hitbox only during the checked actions.
+                  public boolean onlyElytra = false;
+                  public boolean onlySwimming = false;
+                  public boolean onlyShield = false;
+                  // Generic player only: never draw the local player's own hitbox.
+                  public boolean onlyOtherPlayers = false;
 
                   public boolean isDefault() {
                       return !useCustomColor && mode == Mode.DEFAULT && thickness <= 0f
                           && targetColor == null && hitColor == null
-                          && !onlyElytra && !onlySwimming && !targetOn && !hitOn && !onlyOtherPlayers;
+                          && !targetOn && !hitOn && !shieldOn && shieldColor == null
+                          && !onlyElytra && !onlySwimming && !onlyShield && !onlyOtherPlayers;
                   }
               }
+
+              public static final int PLAYER_KEY_LIMIT = 40;
+              /** Slider value that means "no distance limit". */
+              public static final int UNLIMITED_DISTANCE = 201;
+              public static final String PLAYER_ID = "minecraft:player";
+              public static final String PLAYER_PREFIX = "player:";
+              public static final int DEFAULT_SHIELD_COLOR = 0x2E7DFF;
 
               // Master switch. When off, vanilla hitbox rendering is left completely alone.
               public boolean enabled = true;
@@ -643,35 +702,24 @@ jobs:
               // Force every hitbox to one color. Wins over everything else.
               public boolean globalColorEnabled = false;
               public int globalColor = 0xFFFFFF;
-              // Vanilla extras: red eye-height line and blue look vector.
               // Color while the crosshair is on the entity. Applies to every entity.
               public boolean targetColorEnabled = false;
               public int targetColor = 0xFFFF00;
               // Color while the entity is flashing red from being hit. Applies to every entity.
               public boolean hitColorEnabled = false;
               public int hitColor = 0xFF0000;
+              // Vanilla extras: red eye-height line and blue look vector.
               public boolean showEyeLine = true;
               public boolean showLookVector = true;
+              // Hitboxes farther than this many blocks are hidden. 201 means no limit.
+              public int maxDistance = UNLIMITED_DISTANCE;
               // Per entity type settings, keyed by registry id such as "minecraft:creeper".
+              // Custom players are stored here too, keyed "player:<lowercase name>".
               public Map<String, EntitySettings> entities = new HashMap<>();
+              // Usernames added on the player screen, in the case the user typed them.
+              public List<String> customPlayers = new ArrayList<>();
 
               // ---- lookups ----
-
-              /** Restores every setting to its default. Hotkeys are vanilla key bindings and are not touched. */
-              public void resetAll() {
-                  HitboxConfig defaults = new HitboxConfig();
-                  enabled = defaults.enabled;
-                  presetColors = defaults.presetColors;
-                  globalColorEnabled = defaults.globalColorEnabled;
-                  globalColor = defaults.globalColor;
-                  targetColorEnabled = defaults.targetColorEnabled;
-                  targetColor = defaults.targetColor;
-                  hitColorEnabled = defaults.hitColorEnabled;
-                  hitColor = defaults.hitColor;
-                  showEyeLine = defaults.showEyeLine;
-                  showLookVector = defaults.showLookVector;
-                  entities = new HashMap<>();
-              }
 
               public EntitySettings settings(String id) {
                   return entities.get(id);
@@ -682,18 +730,47 @@ jobs:
               }
 
               public void tidy(String id) {
+                  if (id.startsWith(PLAYER_PREFIX)) {
+                      return; // custom players are kept even when everything is default
+                  }
                   EntitySettings s = entities.get(id);
                   if (s != null && s.isDefault()) {
                       entities.remove(id);
                   }
               }
 
-              public Mode modeFor(String id) {
-                  EntitySettings s = entities.get(id);
-                  return s == null || s.mode == null ? Mode.DEFAULT : s.mode;
+              public static boolean isPlayerKey(String id) {
+                  return PLAYER_ID.equals(id) || id.startsWith(PLAYER_PREFIX);
               }
 
-              private static final String PLAYER_ID = "minecraft:player";
+              public static String playerKeyFor(String username) {
+                  return PLAYER_PREFIX + username.toLowerCase(Locale.ROOT);
+              }
+
+              /** The key of a custom player entry for this username, or null if the name was not added. */
+              public String customPlayerKey(String username) {
+                  for (String name : customPlayers) {
+                      if (name.equalsIgnoreCase(username)) {
+                          return playerKeyFor(name);
+                      }
+                  }
+                  return null;
+              }
+
+              public boolean addCustomPlayer(String username) {
+                  String name = username.trim();
+                  if (name.isEmpty() || customPlayers.size() >= PLAYER_KEY_LIMIT || customPlayerKey(name) != null) {
+                      return false;
+                  }
+                  customPlayers.add(name);
+                  edit(playerKeyFor(name));
+                  return true;
+              }
+
+              public void removeCustomPlayer(String username) {
+                  customPlayers.removeIf(n -> n.equalsIgnoreCase(username));
+                  entities.remove(playerKeyFor(username));
+              }
 
               /** True when the player screen asks to skip the local player's own hitbox. */
               public boolean hideOwnPlayer() {
@@ -701,65 +778,9 @@ jobs:
                   return s != null && s.onlyOtherPlayers;
               }
 
-              /**
-               * Hit color beats targeted color, which beats the normal color. The player uses its own
-               * colors only when its toggles are on, other entities use theirs whenever one is set.
-               */
-              public int finalColor(String id, boolean hit, boolean targeted) {
+              public Mode modeFor(String id) {
                   EntitySettings s = entities.get(id);
-                  boolean player = PLAYER_ID.equals(id);
-                  if (hit) {
-                      if (player) {
-                          if (s != null && s.hitOn) {
-                              return (s.hitColor != null ? s.hitColor : 0xFF0000) & 0xFFFFFF;
-                          }
-                      } else if (s != null && s.hitColor != null) {
-                          return s.hitColor & 0xFFFFFF;
-                      }
-                      if (hitColorEnabled) {
-                          return hitColor & 0xFFFFFF;
-                      }
-                  }
-                  if (targeted) {
-                      if (player) {
-                          if (s != null && s.targetOn) {
-                              return (s.targetColor != null ? s.targetColor : 0xFFFF00) & 0xFFFFFF;
-                          }
-                      } else if (s != null && s.targetColor != null) {
-                          return s.targetColor & 0xFFFFFF;
-                      }
-                      if (targetColorEnabled) {
-                          return targetColor & 0xFFFFFF;
-                      }
-                  }
-                  return colorFor(id);
-              }
-
-              public int effectiveTargetColor(String id) {
-                  EntitySettings s = entities.get(id);
-                  return (s != null && s.targetColor != null ? s.targetColor : targetColor) & 0xFFFFFF;
-              }
-
-              public int effectiveHitColor(String id) {
-                  EntitySettings s = entities.get(id);
-                  return (s != null && s.hitColor != null ? s.hitColor : hitColor) & 0xFFFFFF;
-              }
-
-              /** False when a player-only elytra/swimming filter hides this entity right now. */
-              public boolean passesStateFilter(String id, net.minecraft.entity.Entity entity) {
-                  EntitySettings s = entities.get(id);
-                  if (s == null || (!s.onlyElytra && !s.onlySwimming)) {
-                      return true;
-                  }
-                  if (!(entity instanceof net.minecraft.entity.LivingEntity living)) {
-                      return true;
-                  }
-                  return (s.onlyElytra && living.isGliding()) || (s.onlySwimming && living.isSwimming());
-              }
-
-              public float thicknessFor(String id) {
-                  EntitySettings s = entities.get(id);
-                  return s == null ? 0f : Math.max(0f, s.thickness);
+                  return s == null || s.mode == null ? Mode.DEFAULT : s.mode;
               }
 
               /** Priority: global override, then the entity's own color, then preset, then vanilla white. */
@@ -786,18 +807,166 @@ jobs:
                       return "Custom color";
                   }
                   if (presetColors) {
-                      return "Preset color";
+                      return "Themed color";
                   }
                   return "Vanilla white";
               }
 
-              // ---- persistence ----
+              /**
+               * Hit color beats shield color, which beats targeted color, which beats the normal color.
+               * Players use their own targeted / hit / shield colors only when those toggles are on; other
+               * entities use theirs whenever one is set.
+               */
+              public int finalColor(String id, boolean hit, boolean targeted, boolean blocking) {
+                  EntitySettings s = entities.get(id);
+                  boolean player = isPlayerKey(id);
+                  if (hit) {
+                      if (player) {
+                          if (s != null && s.hitOn) {
+                              return (s.hitColor != null ? s.hitColor : 0xFF0000) & 0xFFFFFF;
+                          }
+                      } else if (s != null && s.hitColor != null) {
+                          return s.hitColor & 0xFFFFFF;
+                      }
+                      if (hitColorEnabled) {
+                          return hitColor & 0xFFFFFF;
+                      }
+                  }
+                  if (blocking && player && s != null && s.shieldOn) {
+                      return (s.shieldColor != null ? s.shieldColor : DEFAULT_SHIELD_COLOR) & 0xFFFFFF;
+                  }
+                  if (targeted) {
+                      if (player) {
+                          if (s != null && s.targetOn) {
+                              return (s.targetColor != null ? s.targetColor : 0xFFFF00) & 0xFFFFFF;
+                          }
+                      } else if (s != null && s.targetColor != null) {
+                          return s.targetColor & 0xFFFFFF;
+                      }
+                      if (targetColorEnabled) {
+                          return targetColor & 0xFFFFFF;
+                      }
+                  }
+                  return colorFor(id);
+              }
+
+              public int effectiveTargetColor(String id) {
+                  EntitySettings s = entities.get(id);
+                  return (s != null && s.targetColor != null ? s.targetColor : targetColor) & 0xFFFFFF;
+              }
+
+              public int effectiveHitColor(String id) {
+                  EntitySettings s = entities.get(id);
+                  return (s != null && s.hitColor != null ? s.hitColor : hitColor) & 0xFFFFFF;
+              }
+
+              /** False when a player-only elytra/swimming/shield filter hides this entity right now. */
+              public boolean passesStateFilter(String id, net.minecraft.entity.Entity entity) {
+                  EntitySettings s = entities.get(id);
+                  if (s == null || (!s.onlyElytra && !s.onlySwimming && !s.onlyShield)) {
+                      return true;
+                  }
+                  if (!(entity instanceof net.minecraft.entity.LivingEntity living)) {
+                      return true;
+                  }
+                  return (s.onlyElytra && living.isGliding())
+                      || (s.onlySwimming && living.isSwimming())
+                      || (s.onlyShield && living.isBlocking());
+              }
+
+              public float thicknessFor(String id) {
+                  EntitySettings s = entities.get(id);
+                  return s == null ? 0f : Math.max(0f, s.thickness);
+              }
+
+              // ---- copying ----
 
               private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-              private static HitboxConfig instance = new HitboxConfig();
 
+              private static HitboxConfig copyOf(HitboxConfig source) {
+                  HitboxConfig c = GSON.fromJson(GSON.toJson(source), HitboxConfig.class);
+                  c.normalize();
+                  return c;
+              }
+
+              /** Replaces every setting in this object with a deep copy of the other object's settings. */
+              public void copyFrom(HitboxConfig other) {
+                  HitboxConfig c = copyOf(other);
+                  enabled = c.enabled;
+                  presetColors = c.presetColors;
+                  globalColorEnabled = c.globalColorEnabled;
+                  globalColor = c.globalColor;
+                  targetColorEnabled = c.targetColorEnabled;
+                  targetColor = c.targetColor;
+                  hitColorEnabled = c.hitColorEnabled;
+                  hitColor = c.hitColor;
+                  showEyeLine = c.showEyeLine;
+                  showLookVector = c.showLookVector;
+                  maxDistance = c.maxDistance;
+                  entities = c.entities;
+                  customPlayers = c.customPlayers;
+              }
+
+              /** Restores every setting of this preset to its default. */
+              public void resetAll() {
+                  copyFrom(new HitboxConfig());
+              }
+
+              private void normalize() {
+                  if (entities == null) {
+                      entities = new HashMap<>();
+                  }
+                  if (customPlayers == null) {
+                      customPlayers = new ArrayList<>();
+                  }
+                  entities.values().removeIf(s -> s == null);
+                  for (EntitySettings s : entities.values()) {
+                      if (s.mode == null) {
+                          s.mode = Mode.DEFAULT;
+                      }
+                  }
+                  for (String name : customPlayers) {
+                      entities.computeIfAbsent(playerKeyFor(name), k -> new EntitySettings());
+                  }
+                  maxDistance = Math.max(0, Math.min(UNLIMITED_DISTANCE, maxDistance));
+              }
+
+              // ---- presets and persistence ----
+
+              public static final int MAX_PRESETS = 10;
+
+              public static class Preset {
+                  public String name = "Preset one";
+                  // Which "Preset hotkey N" entry in Options > Controls switches to this preset (1 to 10).
+                  public int slot = 1;
+                  public HitboxConfig settings = new HitboxConfig();
+              }
+
+              private static class FileData {
+                  int activePreset = 0;
+                  List<Preset> presets = new ArrayList<>();
+              }
+
+              private static final HitboxConfig instance = new HitboxConfig();
+              private static FileData data = newFileData();
+
+              private static FileData newFileData() {
+                  FileData d = new FileData();
+                  d.presets.add(new Preset());
+                  return d;
+              }
+
+              /** The settings of the active preset. */
               public static HitboxConfig get() {
                   return instance;
+              }
+
+              public static List<Preset> presets() {
+                  return data.presets;
+              }
+
+              public static int activeIndex() {
+                  return data.activePreset;
               }
 
               private static Path path() {
@@ -806,38 +975,143 @@ jobs:
 
               public static void load() {
                   Path p = path();
+                  data = newFileData();
                   if (Files.exists(p)) {
                       try (Reader reader = Files.newBufferedReader(p)) {
-                          HitboxConfig loaded = GSON.fromJson(reader, HitboxConfig.class);
-                          if (loaded != null) {
-                              instance = loaded;
+                          JsonElement root = JsonParser.parseReader(reader);
+                          if (root != null && root.isJsonObject()) {
+                              JsonObject obj = root.getAsJsonObject();
+                              if (obj.has("presets")) {
+                                  FileData loaded = GSON.fromJson(obj, FileData.class);
+                                  if (loaded != null) {
+                                      data = loaded;
+                                  }
+                              } else {
+                                  // Older single-settings file becomes "Preset one".
+                                  HitboxConfig legacy = GSON.fromJson(obj, HitboxConfig.class);
+                                  if (legacy != null) {
+                                      data.presets.get(0).settings = legacy;
+                                  }
+                              }
                           }
                       } catch (Exception e) {
                           System.err.println("[Hitbox Customizer] Could not read config, using defaults: " + e);
+                          data = newFileData();
                       }
                   }
-                  instance.normalize();
+                  normalizeData();
+                  instance.copyFrom(data.presets.get(data.activePreset).settings);
                   save();
               }
 
+              private static void normalizeData() {
+                  if (data.presets == null) {
+                      data.presets = new ArrayList<>();
+                  }
+                  data.presets.removeIf(pr -> pr == null);
+                  if (data.presets.isEmpty()) {
+                      data.presets.add(new Preset());
+                  }
+                  while (data.presets.size() > MAX_PRESETS) {
+                      data.presets.remove(data.presets.size() - 1);
+                  }
+                  boolean[] used = new boolean[MAX_PRESETS + 1];
+                  for (Preset pr : data.presets) {
+                      if (pr.name == null || pr.name.isBlank()) {
+                          pr.name = "Preset";
+                      }
+                      if (pr.settings == null) {
+                          pr.settings = new HitboxConfig();
+                      }
+                      pr.settings.normalize();
+                      if (pr.slot < 1 || pr.slot > MAX_PRESETS || used[pr.slot]) {
+                          pr.slot = 0;
+                      } else {
+                          used[pr.slot] = true;
+                      }
+                  }
+                  for (Preset pr : data.presets) {
+                      if (pr.slot == 0) {
+                          for (int s = 1; s <= MAX_PRESETS; s++) {
+                              if (!used[s]) {
+                                  used[s] = true;
+                                  pr.slot = s;
+                                  break;
+                              }
+                          }
+                      }
+                  }
+                  data.activePreset = Math.max(0, Math.min(data.presets.size() - 1, data.activePreset));
+              }
+
+              /** Copies the live settings back into the active preset. */
+              private static void commit() {
+                  data.presets.get(data.activePreset).settings.copyFrom(instance);
+              }
+
               public static void save() {
+                  commit();
                   try {
-                      Files.writeString(path(), GSON.toJson(instance));
+                      Files.writeString(path(), GSON.toJson(data));
                   } catch (Exception e) {
                       System.err.println("[Hitbox Customizer] Could not write config: " + e);
                   }
               }
 
-              private void normalize() {
-                  if (entities == null) {
-                      entities = new HashMap<>();
+              public static void select(int index) {
+                  if (index < 0 || index >= data.presets.size() || index == data.activePreset) {
+                      return;
                   }
-                  entities.values().removeIf(s -> s == null);
-                  for (EntitySettings s : entities.values()) {
-                      if (s.mode == null) {
-                          s.mode = Mode.DEFAULT;
+                  commit();
+                  data.activePreset = index;
+                  instance.copyFrom(data.presets.get(index).settings);
+                  save();
+              }
+
+              /** Switches to the preset that uses this hotkey slot. Returns its name, or null if none uses it. */
+              public static String selectBySlot(int slot) {
+                  for (int i = 0; i < data.presets.size(); i++) {
+                      if (data.presets.get(i).slot == slot) {
+                          select(i);
+                          return data.presets.get(i).name;
                       }
                   }
+                  return null;
+              }
+
+              /** Adds a copy of the current settings as a new preset and switches to it. */
+              public static boolean addPreset() {
+                  if (data.presets.size() >= MAX_PRESETS) {
+                      return false;
+                  }
+                  commit();
+                  boolean[] used = new boolean[MAX_PRESETS + 1];
+                  for (Preset pr : data.presets) {
+                      used[pr.slot] = true;
+                  }
+                  Preset created = new Preset();
+                  created.name = "Preset " + (data.presets.size() + 1);
+                  for (int s = 1; s <= MAX_PRESETS; s++) {
+                      if (!used[s]) {
+                          created.slot = s;
+                          break;
+                      }
+                  }
+                  created.settings = copyOf(instance);
+                  data.presets.add(created);
+                  data.activePreset = data.presets.size() - 1;
+                  save();
+                  return true;
+              }
+
+              public static void deleteActivePreset() {
+                  if (data.presets.size() <= 1) {
+                      return;
+                  }
+                  data.presets.remove(data.activePreset);
+                  data.activePreset = Math.max(0, data.activePreset - 1);
+                  instance.copyFrom(data.presets.get(data.activePreset).settings);
+                  save();
               }
           }
           HB_EOF
@@ -1134,14 +1408,15 @@ jobs:
 
           import java.util.ArrayList;
           import java.util.List;
+          import java.util.Locale;
 
-          /** Color and visibility settings for one entity type. */
+          /** Color, width and visibility settings for one entity type, the player, or one custom player. */
           public class EntityEditScreen extends Screen {
               // Mouse position from the last frame, in the same units the buttons are drawn in.
               private double lastMouseX;
               private double lastMouseY;
               private static final int PW = 320;
-              private static final int BASE_PH = 254;
+              private static final float BASE_WIDTH = 2.5f;
 
               private final Screen parent;
               private final String entityId;
@@ -1155,34 +1430,126 @@ jobs:
                   this.entityName = entityName;
               }
 
+              private boolean isPlayerKey() {
+                  return HitboxConfig.isPlayerKey(entityId);
+              }
+
+              private boolean isUserPlayer() {
+                  return entityId.startsWith(HitboxConfig.PLAYER_PREFIX);
+              }
+
               private int px() {
                   return (this.width - PW) / 2;
               }
 
-              private boolean isPlayer() {
-                  return entityId.equals("minecraft:player");
-              }
-
               private int ph() {
-                  return BASE_PH + (isPlayer() ? 12 : 0);
+                  return isPlayerKey() ? 258 : 254;
               }
 
               private int py() {
                   return (this.height - ph()) / 2;
               }
 
+              // ---- small helpers shared by both layouts ----
+
+              private void save() {
+                  HitboxConfig.save();
+              }
+
+              private boolean isCustom() {
+                  HitboxConfig.EntitySettings s = HitboxConfig.get().settings(entityId);
+                  return s != null && s.useCustomColor;
+              }
+
+              private boolean hasTarget() {
+                  HitboxConfig.EntitySettings s = HitboxConfig.get().settings(entityId);
+                  return s != null && s.targetColor != null;
+              }
+
+              private boolean hasHit() {
+                  HitboxConfig.EntitySettings s = HitboxConfig.get().settings(entityId);
+                  return s != null && s.hitColor != null;
+              }
+
+              /** Moves the line width one step away from the current value, starting from vanilla's width. */
+              private void stepWidth(float delta) {
+                  HitboxConfig.EntitySettings s = HitboxConfig.get().edit(entityId);
+                  float current = s.thickness <= 0f ? BASE_WIDTH : s.thickness;
+                  float next = Math.round((current + delta) * 2f) / 2f;
+                  s.thickness = Math.max(0.5f, Math.min(10f, next));
+                  save();
+              }
+
+              private void resetWidth() {
+                  HitboxConfig.get().edit(entityId).thickness = 0f;
+                  save();
+              }
+
+              private String widthLabel() {
+                  float t = HitboxConfig.get().thicknessFor(entityId);
+                  return t <= 0f ? "Default" : String.format(Locale.ROOT, "%.1f", t);
+              }
+
+              /** kind: 0 targeted, 1 on hit, 2 shield up. */
+              private boolean playerFlag(int kind) {
+                  HitboxConfig.EntitySettings s = HitboxConfig.get().settings(entityId);
+                  if (s == null) {
+                      return false;
+                  }
+                  return kind == 0 ? s.targetOn : kind == 1 ? s.hitOn : s.shieldOn;
+              }
+
+              private int playerColor(int kind) {
+                  HitboxConfig.EntitySettings s = HitboxConfig.get().settings(entityId);
+                  Integer own = s == null ? null : kind == 0 ? s.targetColor : kind == 1 ? s.hitColor : s.shieldColor;
+                  int fallback = kind == 0 ? 0xFFFF00 : kind == 1 ? 0xFF0000 : HitboxConfig.DEFAULT_SHIELD_COLOR;
+                  return (own != null ? own : fallback) & 0xFFFFFF;
+              }
+
+              private void togglePlayerFlag(int kind) {
+                  HitboxConfig.EntitySettings s = HitboxConfig.get().edit(entityId);
+                  if (kind == 0) {
+                      s.targetOn = !s.targetOn;
+                  } else if (kind == 1) {
+                      s.hitOn = !s.hitOn;
+                  } else {
+                      s.shieldOn = !s.shieldOn;
+                  }
+                  save();
+              }
+
+              private void pickPlayerColor(int kind, String title) {
+                  this.client.setScreen(new ColorPickerScreen(this, title, playerColor(kind), rgb -> {
+                      HitboxConfig.EntitySettings s = HitboxConfig.get().edit(entityId);
+                      if (kind == 0) {
+                          s.targetColor = rgb;
+                          s.targetOn = true;
+                      } else if (kind == 1) {
+                          s.hitColor = rgb;
+                          s.hitOn = true;
+                      } else {
+                          s.shieldColor = rgb;
+                          s.shieldOn = true;
+                      }
+                      save();
+                  }));
+              }
+
               @Override
               protected void init() {
                   buttons.clear();
-                  HitboxConfig cfg = HitboxConfig.get();
                   int x = px() + 14;
                   int w = PW - 28;
                   int y = py() + 92;
-
-                  if (isPlayer()) {
-                      initPlayer(cfg, x, y, w);
-                      return;
+                  if (isPlayerKey()) {
+                      initPlayer(x, y, w);
+                  } else {
+                      initEntity(x, y, w);
                   }
+              }
+
+              private void initEntity(int x, int y, int w) {
+                  HitboxConfig cfg = HitboxConfig.get();
 
                   buttons.add(new UiButton(x, y, w, 18,
                       () -> "Use custom color: " + (isCustom() ? "ON" : "OFF"),
@@ -1194,18 +1561,16 @@ jobs:
 
                   buttons.add(new UiButton(x, y + 22, w, 18,
                       () -> "Choose color...",
-                      () -> {
-                          HitboxConfig.EntitySettings s = cfg.edit(entityId);
-                          this.client.setScreen(new ColorPickerScreen(this, "Hitbox color: " + entityName, s.color, EntityColors.palette(entityId), rgb -> {
+                      () -> this.client.setScreen(new ColorPickerScreen(this, "Hitbox color: " + entityName,
+                          cfg.edit(entityId).color, EntityColors.palette(entityId), rgb -> {
                               HitboxConfig.EntitySettings edited = cfg.edit(entityId);
                               edited.color = rgb;
                               edited.useCustomColor = true;
                               save();
+                          }))).withSwatch(() -> {
+                              HitboxConfig.EntitySettings s = cfg.settings(entityId);
+                              return s == null ? 0xFFFFFF : s.color;
                           }));
-                      }).withSwatch(() -> {
-                          HitboxConfig.EntitySettings s = cfg.settings(entityId);
-                          return s == null ? 0xFFFFFF : s.color;
-                      }));
 
                   buttons.add(new UiButton(x, y + 44, w, 18,
                       () -> "Show hitbox: " + cfg.modeFor(entityId).label(),
@@ -1215,22 +1580,10 @@ jobs:
                           save();
                       }));
 
-                  buttons.add(new UiButton(x, y + 66, 24, 18, () -> "-", () -> {
-                      HitboxConfig.EntitySettings s = cfg.edit(entityId);
-                      s.thickness = s.thickness <= 0.5f ? 0f : s.thickness - 0.5f;
-                      save();
-                  }));
+                  buttons.add(new UiButton(x, y + 66, 24, 18, () -> "-", () -> stepWidth(-0.5f)));
                   buttons.add(new UiButton(x + 28, y + 66, w - 56, 18,
-                      () -> "Thickness: " + thicknessLabel(), () -> {
-                          HitboxConfig.EntitySettings s = cfg.edit(entityId);
-                          s.thickness = 0f;
-                          save();
-                      }));
-                  buttons.add(new UiButton(x + w - 24, y + 66, 24, 18, () -> "+", () -> {
-                      HitboxConfig.EntitySettings s = cfg.edit(entityId);
-                      s.thickness = s.thickness <= 0f ? 1.0f : Math.min(10f, s.thickness + 0.5f);
-                      save();
-                  }));
+                      () -> "Thickness: " + widthLabel() + " (click to reset)", this::resetWidth));
+                  buttons.add(new UiButton(x + w - 24, y + 66, 24, 18, () -> "+", () -> stepWidth(0.5f)));
 
                   int half = (w - 6) / 2;
                   buttons.add(new UiButton(x, y + 88, half - 22, 18,
@@ -1262,23 +1615,21 @@ jobs:
                       }
                   }));
 
-                  int bottomY = y + 110;
-                  buttons.add(new UiButton(x, bottomY, (w - 6) / 2, 18,
+                  buttons.add(new UiButton(x, y + 110, half, 18,
                       () -> "Reset this entity",
                       () -> {
                           cfg.entities.remove(entityId);
-                          HitboxConfig.save();
+                          save();
                       }));
-
-                  buttons.add(new UiButton(x + (w - 6) / 2 + 6, bottomY, (w - 6) / 2, 18,
-                      () -> "Back",
-                      this::close));
+                  buttons.add(new UiButton(x + half + 6, y + 110, half, 18, () -> "Back", this::close));
               }
 
-              private void initPlayer(HitboxConfig cfg, int x, int y, int w) {
+              private void initPlayer(int x, int y, int w) {
+                  HitboxConfig cfg = HitboxConfig.get();
                   int half = (w - 6) / 2;
-                  int step = 21;
                   int x2 = x + half + 6;
+                  int step = 20;
+                  boolean user = isUserPlayer();
 
                   // Row 0: custom color
                   buttons.add(new UiButton(x, y, half, 18,
@@ -1290,7 +1641,7 @@ jobs:
                       }));
                   buttons.add(new UiButton(x2, y, half, 18,
                       () -> "Choose color...",
-                      () -> this.client.setScreen(new ColorPickerScreen(this, "Player hitbox color",
+                      () -> this.client.setScreen(new ColorPickerScreen(this, "Hitbox color: " + entityName,
                           cfg.edit(entityId).color, EntityColors.palette(entityId), rgb -> {
                               HitboxConfig.EntitySettings edited = cfg.edit(entityId);
                               edited.color = rgb;
@@ -1301,71 +1652,37 @@ jobs:
                               return s == null ? 0xFFFFFF : s.color;
                           }));
 
-                  // Row 1: visibility
-                  buttons.add(new UiButton(x, y + step, w, 18,
-                      () -> "Show hitbox: " + cfg.modeFor(entityId).label(),
+                  // Row 1: visibility and width
+                  buttons.add(new UiButton(x, y + step, half, 18,
+                      () -> "Show: " + cfg.modeFor(entityId).label(),
                       () -> {
                           HitboxConfig.EntitySettings s = cfg.edit(entityId);
                           s.mode = s.mode.next();
                           save();
                       }));
+                  buttons.add(new UiButton(x2, y + step, 22, 18, () -> "-", () -> stepWidth(-0.5f)));
+                  buttons.add(new UiButton(x2 + 25, y + step, half - 50, 18,
+                      () -> "Width: " + widthLabel(), this::resetWidth));
+                  buttons.add(new UiButton(x2 + half - 22, y + step, 22, 18, () -> "+", () -> stepWidth(0.5f)));
 
-                  // Row 2: thickness
-                  buttons.add(new UiButton(x, y + step * 2, 24, 18, () -> "-", () -> {
-                      HitboxConfig.EntitySettings s = cfg.edit(entityId);
-                      s.thickness = s.thickness <= 0.5f ? 0f : s.thickness - 0.5f;
-                      save();
-                  }));
-                  buttons.add(new UiButton(x + 28, y + step * 2, w - 56, 18,
-                      () -> "Thickness: " + thicknessLabel(), () -> {
-                          HitboxConfig.EntitySettings s = cfg.edit(entityId);
-                          s.thickness = 0f;
-                          save();
-                      }));
-                  buttons.add(new UiButton(x + w - 24, y + step * 2, 24, 18, () -> "+", () -> {
-                      HitboxConfig.EntitySettings s = cfg.edit(entityId);
-                      s.thickness = s.thickness <= 0f ? 1.0f : Math.min(10f, s.thickness + 0.5f);
-                      save();
-                  }));
+                  // Rows 2 to 4: targeted, on hit, shield up
+                  String[] names = {"Targeted", "On hit", "Shield up"};
+                  String[] colorLabels = {"Target color", "Hit color", "Shield color"};
+                  String[] titles = {"Targeted color: " + entityName, "On-hit color: " + entityName,
+                      "Shield-up color: " + entityName};
+                  for (int kind = 0; kind < 3; kind++) {
+                      final int k = kind;
+                      int ry = y + step * (2 + kind);
+                      buttons.add(new UiButton(x, ry, half, 18,
+                          () -> names[k] + ": " + (playerFlag(k) ? "ON" : "OFF"),
+                          () -> togglePlayerFlag(k)));
+                      buttons.add(new UiButton(x2, ry, half, 18, () -> colorLabels[k],
+                          () -> pickPlayerColor(k, titles[k])).withSwatch(() -> playerColor(k)));
+                  }
 
-                  // Row 3: player-only targeted color
-                  buttons.add(new UiButton(x, y + step * 3, half, 18,
-                      () -> "Targeted: " + (playerFlag(true) ? "ON" : "OFF"),
-                      () -> {
-                          HitboxConfig.EntitySettings s = cfg.edit(entityId);
-                          s.targetOn = !s.targetOn;
-                          save();
-                      }));
-                  buttons.add(new UiButton(x2, y + step * 3, half, 18,
-                      () -> "Target color...",
-                      () -> this.client.setScreen(new ColorPickerScreen(this, "Player targeted color",
-                          playerColor(true), rgb -> {
-                              HitboxConfig.EntitySettings s = cfg.edit(entityId);
-                              s.targetColor = rgb;
-                              s.targetOn = true;
-                              save();
-                          }))).withSwatch(() -> playerColor(true)));
-
-                  // Row 4: player-only on-hit color
-                  buttons.add(new UiButton(x, y + step * 4, half, 18,
-                      () -> "On hit: " + (playerFlag(false) ? "ON" : "OFF"),
-                      () -> {
-                          HitboxConfig.EntitySettings s = cfg.edit(entityId);
-                          s.hitOn = !s.hitOn;
-                          save();
-                      }));
-                  buttons.add(new UiButton(x2, y + step * 4, half, 18,
-                      () -> "Hit color...",
-                      () -> this.client.setScreen(new ColorPickerScreen(this, "Player on-hit color",
-                          playerColor(false), rgb -> {
-                              HitboxConfig.EntitySettings s = cfg.edit(entityId);
-                              s.hitColor = rgb;
-                              s.hitOn = true;
-                              save();
-                          }))).withSwatch(() -> playerColor(false)));
-
-                  // Row 5: elytra / swimming filters
-                  buttons.add(new UiButton(x, y + step * 5, half, 18, () -> "Elytra only", () -> {
+                  // Row 5: only show during these actions
+                  int third = (w - 12) / 3;
+                  buttons.add(new UiButton(x, y + step * 5, third, 18, () -> "Elytra only", () -> {
                       HitboxConfig.EntitySettings s = cfg.edit(entityId);
                       s.onlyElytra = !s.onlyElytra;
                       save();
@@ -1373,7 +1690,7 @@ jobs:
                       HitboxConfig.EntitySettings s = cfg.settings(entityId);
                       return s != null && s.onlyElytra;
                   }));
-                  buttons.add(new UiButton(x2, y + step * 5, half, 18, () -> "Swimming only", () -> {
+                  buttons.add(new UiButton(x + third + 6, y + step * 5, third, 18, () -> "Swimming only", () -> {
                       HitboxConfig.EntitySettings s = cfg.edit(entityId);
                       s.onlySwimming = !s.onlySwimming;
                       save();
@@ -1381,36 +1698,43 @@ jobs:
                       HitboxConfig.EntitySettings s = cfg.settings(entityId);
                       return s != null && s.onlySwimming;
                   }));
-
-                  // Row 6: other players only
-                  buttons.add(new UiButton(x, y + step * 6, w, 18, () -> "Only other players (hide my own hitbox)", () -> {
+                  buttons.add(new UiButton(x + (third + 6) * 2, y + step * 5, third, 18, () -> "Shield only", () -> {
                       HitboxConfig.EntitySettings s = cfg.edit(entityId);
-                      s.onlyOtherPlayers = !s.onlyOtherPlayers;
+                      s.onlyShield = !s.onlyShield;
                       save();
                   }).withCheckbox(() -> {
                       HitboxConfig.EntitySettings s = cfg.settings(entityId);
-                      return s != null && s.onlyOtherPlayers;
+                      return s != null && s.onlyShield;
                   }));
 
-                  // Row 7: reset / back
-                  buttons.add(new UiButton(x, y + step * 7, half, 18,
-                      () -> "Reset player",
-                      () -> {
-                          cfg.entities.remove(entityId);
-                          HitboxConfig.save();
+                  if (user) {
+                      buttons.add(new UiButton(x, y + step * 6, half, 18, () -> "Remove player", () -> {
+                          cfg.removeCustomPlayer(entityName);
+                          save();
+                          close();
                       }));
-                  buttons.add(new UiButton(x2, y + step * 7, half, 18, () -> "Back", this::close));
-              }
-
-              private boolean playerFlag(boolean target) {
-                  HitboxConfig.EntitySettings s = HitboxConfig.get().settings(entityId);
-                  return s != null && (target ? s.targetOn : s.hitOn);
-              }
-
-              private int playerColor(boolean target) {
-                  HitboxConfig.EntitySettings s = HitboxConfig.get().settings(entityId);
-                  Integer own = s == null ? null : (target ? s.targetColor : s.hitColor);
-                  return (own != null ? own : (target ? 0xFFFF00 : 0xFF0000)) & 0xFFFFFF;
+                      buttons.add(new UiButton(x2, y + step * 6, half, 18, () -> "Reset player", () -> {
+                          cfg.entities.put(entityId, new HitboxConfig.EntitySettings());
+                          save();
+                      }));
+                      buttons.add(new UiButton(x, y + step * 7, w, 18, () -> "Back", this::close));
+                  } else {
+                      buttons.add(new UiButton(x, y + step * 6, half, 18, () -> "Only other players", () -> {
+                          HitboxConfig.EntitySettings s = cfg.edit(entityId);
+                          s.onlyOtherPlayers = !s.onlyOtherPlayers;
+                          save();
+                      }).withCheckbox(() -> {
+                          HitboxConfig.EntitySettings s = cfg.settings(entityId);
+                          return s != null && s.onlyOtherPlayers;
+                      }));
+                      buttons.add(new UiButton(x2, y + step * 6, half, 18, () -> "Custom players...",
+                          () -> this.client.setScreen(new PlayerListScreen(this))));
+                      buttons.add(new UiButton(x, y + step * 7, half, 18, () -> "Reset player", () -> {
+                          cfg.entities.remove(entityId);
+                          save();
+                      }));
+                      buttons.add(new UiButton(x2, y + step * 7, half, 18, () -> "Back", this::close));
+                  }
               }
 
               private int swatchX(int i) {
@@ -1419,30 +1743,6 @@ jobs:
 
               private int swatchY() {
                   return py() + 75;
-              }
-
-              private boolean hasTarget() {
-                  HitboxConfig.EntitySettings s = HitboxConfig.get().settings(entityId);
-                  return s != null && s.targetColor != null;
-              }
-
-              private boolean hasHit() {
-                  HitboxConfig.EntitySettings s = HitboxConfig.get().settings(entityId);
-                  return s != null && s.hitColor != null;
-              }
-
-              private String thicknessLabel() {
-                  float t = HitboxConfig.get().thicknessFor(entityId);
-                  return t <= 0f ? "Default (click to reset)" : String.format("%.1f (click to reset)", t);
-              }
-
-              private boolean isCustom() {
-                  HitboxConfig.EntitySettings s = HitboxConfig.get().settings(entityId);
-                  return s != null && s.useCustomColor;
-              }
-
-              private void save() {
-                  HitboxConfig.save();
               }
 
               @Override
@@ -1458,7 +1758,7 @@ jobs:
                   g.drawStrokedRectangle(px, py, PW, ph(), Theme.BORDER);
 
                   g.drawText(this.textRenderer, entityName, px + 14, py + 10, Theme.TEXT, false);
-                  g.drawText(this.textRenderer, entityId, px + 14, py + 22, Theme.DIM, false);
+                  g.drawText(this.textRenderer, isUserPlayer() ? "Custom player" : entityId, px + 14, py + 22, Theme.DIM, false);
 
                   int color = cfg.colorFor(entityId);
                   g.fill(px + 14, py + 38, px + 14 + 40, py + 38 + 40, 0xFF000000 | color);
@@ -1480,10 +1780,10 @@ jobs:
                       b.draw(g, this.textRenderer, mouseX, mouseY);
                   }
 
-                  int ty = py + 92 + 110 + 24;
-                  if (!isPlayer()) {
-                  g.drawText(this.textRenderer, "Default: follows F3+B or the hotkey. Always on: forced on.", px + 14, ty, Theme.DIM, false);
-                  g.drawText(this.textRenderer, "Never on: hidden. Target/On hit: x clears back to global.", px + 14, ty + 11, Theme.DIM, false);
+                  if (!isPlayerKey()) {
+                      int ty = py + 92 + 110 + 24;
+                      g.drawText(this.textRenderer, "Default: follows F3+B or the hotkey. Always on: forced on.", px + 14, ty, Theme.DIM, false);
+                      g.drawText(this.textRenderer, "Never on: hidden. Target/On hit: x clears back to global.", px + 14, ty + 11, Theme.DIM, false);
                   }
 
                   super.render(g, mouseX, mouseY, delta);
@@ -1547,12 +1847,14 @@ jobs:
           import java.util.List;
           import java.util.Locale;
 
-          /** Main menu: global options on top, searchable list of every entity type below. */
+          /** Main menu: presets on the left, global options on top, searchable list of every entity below. */
           public class HitboxMenuScreen extends Screen {
               // Mouse position from the last frame, in the same units the buttons are drawn in.
               private double lastMouseX;
               private double lastMouseY;
               private static final int ROW_H = 24;
+              private static final int PRESET_ROWS = 5;
+              private static final int SIDE_W = 124;
               private static final String VERSION = net.fabricmc.loader.api.FabricLoader.getInstance()
                   .getModContainer("hitboxcustomizer")
                   .map(m -> m.getMetadata().getVersion().getFriendlyString()).orElse("dev");
@@ -1564,14 +1866,21 @@ jobs:
 
               private final Screen parent;
               private final List<UiButton> buttons = new ArrayList<>();
+              private final List<UiButton> presetRows = new ArrayList<>();
+              private UiSlider distanceSlider;
               private List<Entry> filtered = new ArrayList<>();
               private TextFieldWidget search;
+              private TextFieldWidget presetName;
+              private boolean syncingName;
               private int firstRow = 0;
+              private int presetScroll = 0;
               private long resetArmedUntil = 0;
+              private long deleteArmedUntil = 0;
               private int listTop;
               private int listBottom;
               private int left;
               private int panelW;
+              private int sideLeft;
 
               public HitboxMenuScreen(Screen parent) {
                   super(Text.literal("Hitbox Customizer"));
@@ -1600,14 +1909,18 @@ jobs:
                   HitboxConfig cfg = HitboxConfig.get();
                   buttons.clear();
 
-                  panelW = Math.min(this.width - 20, 440);
-                  left = (this.width - panelW) / 2;
+                  int gapSide = 8;
+                  int totalW = Math.min(this.width - 12, SIDE_W + gapSide + 440);
+                  panelW = totalW - SIDE_W - gapSide;
+                  sideLeft = (this.width - totalW) / 2;
+                  left = sideLeft + SIDE_W + gapSide;
+
                   int gap = 6;
                   int bw = (panelW - gap * 2) / 3;
-                  int row1 = 30;
-                  int row2 = 52;
-                  int row3 = 74;
                   int bw4 = (panelW - gap * 3) / 4;
+                  int row1 = 28;
+                  int row2 = 48;
+                  int row3 = 68;
 
                   buttons.add(new UiButton(left, row1, bw, 18,
                       () -> "Mod: " + (cfg.enabled ? "ON" : "OFF"),
@@ -1619,7 +1932,7 @@ jobs:
                       () -> "Hitboxes now: " + (HitboxRenderer.isDefaultOn() ? "ON" : "OFF"),
                       () -> HitboxRenderer.quickToggle(this.client)));
                   buttons.add(new UiButton(left + (bw + gap) * 2, row1, bw, 18,
-                      () -> "Preset colors: " + (cfg.presetColors ? "ON" : "OFF"),
+                      () -> "Themed colors: " + (cfg.presetColors ? "ON" : "OFF"),
                       () -> {
                           cfg.presetColors = !cfg.presetColors;
                           HitboxConfig.save();
@@ -1632,7 +1945,7 @@ jobs:
                           HitboxConfig.save();
                       }));
                   buttons.add(new UiButton(left + bw + gap, row2, bw, 18,
-                      () -> "Override color...",
+                      () -> "Override color",
                       () -> this.client.setScreen(new ColorPickerScreen(this, "Color for all hitboxes", cfg.globalColor, rgb -> {
                           cfg.globalColor = rgb;
                           cfg.globalColorEnabled = true;
@@ -1654,7 +1967,7 @@ jobs:
                           HitboxConfig.save();
                       }));
                   buttons.add(new UiButton(left + bw4 + gap, row3, bw4, 18,
-                      () -> "Target color...",
+                      () -> "Target color",
                       () -> this.client.setScreen(new ColorPickerScreen(this, "Color when targeted (all entities)", cfg.targetColor, rgb -> {
                           cfg.targetColor = rgb;
                           cfg.targetColorEnabled = true;
@@ -1667,20 +1980,27 @@ jobs:
                           HitboxConfig.save();
                       }));
                   buttons.add(new UiButton(left + (bw4 + gap) * 3, row3, bw4, 18,
-                      () -> "Hit color...",
+                      () -> "Hit color",
                       () -> this.client.setScreen(new ColorPickerScreen(this, "Color when hit (all entities)", cfg.hitColor, rgb -> {
                           cfg.hitColor = rgb;
                           cfg.hitColorEnabled = true;
                           HitboxConfig.save();
                       }))).withSwatch(() -> cfg.hitColor));
 
+                  distanceSlider = new UiSlider(left, 88, panelW, 18, 0, HitboxConfig.UNLIMITED_DISTANCE,
+                      () -> cfg.maxDistance,
+                      value -> cfg.maxDistance = value,
+                      value -> value >= HitboxConfig.UNLIMITED_DISTANCE
+                          ? "Show hitboxes within: Max (render distance)"
+                          : "Show hitboxes within: " + value + " blocks");
+
                   buttons.add(new UiButton(left + panelW - 90, 6, 90, 16, () -> "Modrinth page",
                       () -> ConfirmLinkScreen.open(this, "https://modrinth.com/project/Customized-Hitboxes")));
 
-                  buttons.add(new UiButton(left + panelW - 104, 98, 104, 18, () -> "Player settings",
+                  buttons.add(new UiButton(left + panelW - 104, 110, 104, 18, () -> "Player settings",
                       () -> this.client.setScreen(new EntityEditScreen(this, "minecraft:player", "Player"))));
 
-                  search = new TextFieldWidget(this.textRenderer, left, 98, panelW - 110, 18, Text.literal("Search"));
+                  search = new TextFieldWidget(this.textRenderer, left, 110, panelW - 110, 18, Text.literal("Search"));
                   search.setPlaceholder(Text.literal("Search any entity (name or id)..."));
                   search.setMaxLength(64);
                   search.setChangedListener(text -> {
@@ -1690,12 +2010,12 @@ jobs:
                   addDrawableChild(search);
                   setInitialFocus(search);
 
-                  listTop = 122;
+                  listTop = 134;
                   listBottom = this.height - 30;
 
-                  buttons.add(new UiButton((this.width - 100) / 2, this.height - 24, 100, 18, () -> "Done", this::close));
-                  buttons.add(new UiButton(left + panelW - 130, this.height - 24, 130, 18,
-                      () -> System.currentTimeMillis() < resetArmedUntil ? "Click again to confirm" : "Reset mod",
+                  buttons.add(new UiButton(left + (panelW - 100) / 2, this.height - 24, 100, 18, () -> "Done", this::close));
+                  buttons.add(new UiButton(left + panelW - 110, this.height - 24, 110, 18,
+                      () -> System.currentTimeMillis() < resetArmedUntil ? "Click to confirm" : "Reset preset",
                       () -> {
                           if (System.currentTimeMillis() < resetArmedUntil) {
                               cfg.resetAll();
@@ -1706,8 +2026,84 @@ jobs:
                           }
                       }));
 
+                  initPresets();
                   refilter(search.getText());
               }
+
+              // ---- presets sidebar ----
+
+              private void initPresets() {
+                  int y = 28 + PRESET_ROWS * 20;
+                  buttons.add(new UiButton(sideLeft, y, SIDE_W, 18,
+                      () -> HitboxConfig.presets().size() >= HitboxConfig.MAX_PRESETS ? "Max presets" : "+ Add preset",
+                      () -> {
+                          if (HitboxConfig.addPreset()) {
+                              presetScroll = Math.max(0, HitboxConfig.presets().size() - PRESET_ROWS);
+                              rebuildPresetRows();
+                              syncPresetName();
+                          }
+                      }));
+
+                  presetName = new TextFieldWidget(this.textRenderer, sideLeft, y + 40, SIDE_W, 16, Text.literal("Preset name"));
+                  presetName.setMaxLength(24);
+                  presetName.setChangedListener(text -> {
+                      if (!syncingName && !text.isBlank()) {
+                          HitboxConfig.presets().get(HitboxConfig.activeIndex()).name = text;
+                          HitboxConfig.save();
+                      }
+                  });
+                  addDrawableChild(presetName);
+
+                  buttons.add(new UiButton(sideLeft, y + 96, SIDE_W, 18,
+                      () -> HitboxConfig.presets().size() <= 1 ? "Can't delete last"
+                          : System.currentTimeMillis() < deleteArmedUntil ? "Click to confirm" : "Delete preset",
+                      () -> {
+                          if (HitboxConfig.presets().size() <= 1) {
+                              return;
+                          }
+                          if (System.currentTimeMillis() < deleteArmedUntil) {
+                              HitboxConfig.deleteActivePreset();
+                              deleteArmedUntil = 0;
+                              presetScroll = 0;
+                              rebuildPresetRows();
+                              syncPresetName();
+                          } else {
+                              deleteArmedUntil = System.currentTimeMillis() + 4000;
+                          }
+                      }));
+
+                  rebuildPresetRows();
+                  syncPresetName();
+              }
+
+              private void rebuildPresetRows() {
+                  presetRows.clear();
+                  List<HitboxConfig.Preset> presets = HitboxConfig.presets();
+                  presetScroll = MathHelper.clamp(presetScroll, 0, Math.max(0, presets.size() - PRESET_ROWS));
+                  for (int i = 0; i < PRESET_ROWS; i++) {
+                      int index = presetScroll + i;
+                      if (index >= presets.size()) {
+                          break;
+                      }
+                      final int target = index;
+                      presetRows.add(new UiButton(sideLeft, 28 + i * 20, SIDE_W, 18,
+                          () -> target < HitboxConfig.presets().size() ? HitboxConfig.presets().get(target).name : "",
+                          () -> {
+                              HitboxConfig.select(target);
+                              deleteArmedUntil = 0;
+                              resetArmedUntil = 0;
+                              syncPresetName();
+                          }).withActive(() -> HitboxConfig.activeIndex() == target));
+                  }
+              }
+
+              private void syncPresetName() {
+                  syncingName = true;
+                  presetName.setText(HitboxConfig.presets().get(HitboxConfig.activeIndex()).name);
+                  syncingName = false;
+              }
+
+              // ---- entity list ----
 
               private void refilter(String query) {
                   String[] tokens = query.toLowerCase(Locale.ROOT).trim().split("\\s+");
@@ -1743,8 +2139,18 @@ jobs:
                   g.fill(0, 0, this.width, this.height, Theme.DIM_BG);
 
                   g.drawText(this.textRenderer, this.title, left, 12, Theme.TEXT, false);
-                  g.drawText(this.textRenderer, "v" + VERSION + " | Made by M4rkusXDD | Icon by Beezwho",
+                  g.drawText(this.textRenderer, "v" + VERSION + " | Made by M4rkusXDD",
                       left + this.textRenderer.getWidth(this.title) + 10, 12, Theme.DIM, false);
+
+                  // Presets sidebar.
+                  g.drawText(this.textRenderer, "Presets", sideLeft, 12, Theme.TEXT, false);
+                  g.drawText(this.textRenderer, "Rename selected:", sideLeft, 28 + PRESET_ROWS * 20 + 28, Theme.DIM, false);
+                  int slot = HitboxConfig.presets().get(HitboxConfig.activeIndex()).slot;
+                  int hy = 28 + PRESET_ROWS * 20 + 64;
+                  g.drawText(this.textRenderer, "Hotkey: slot " + slot, sideLeft, hy, Theme.TEXT, false);
+                  g.drawText(this.textRenderer, "Bind \"Switch to preset", sideLeft, hy + 10, Theme.DIM, false);
+                  g.drawText(this.textRenderer, "hotkey " + slot + "\" in Options", sideLeft, hy + 20, Theme.DIM, false);
+                  g.drawText(this.textRenderer, "> Controls.", sideLeft, hy + 30, Theme.DIM, false);
 
                   firstRow = MathHelper.clamp(firstRow, 0, maxFirstRow());
                   int rows = visibleRows();
@@ -1805,6 +2211,10 @@ jobs:
                   for (UiButton b : buttons) {
                       b.draw(g, this.textRenderer, mouseX, mouseY);
                   }
+                  for (UiButton b : presetRows) {
+                      b.draw(g, this.textRenderer, mouseX, mouseY);
+                  }
+                  distanceSlider.draw(g, this.textRenderer, mouseX, mouseY);
               }
 
               @Override
@@ -1815,7 +2225,17 @@ jobs:
                   double mx = lastMouseX;
                   double my = lastMouseY;
 
+                  if (distanceSlider.contains(mx, my)) {
+                      distanceSlider.press(mx);
+                      return true;
+                  }
                   for (UiButton b : buttons) {
+                      if (b.contains(mx, my)) {
+                          b.click();
+                          return true;
+                      }
+                  }
+                  for (UiButton b : new ArrayList<>(presetRows)) {
                       if (b.contains(mx, my)) {
                           b.click();
                           return true;
@@ -1835,9 +2255,33 @@ jobs:
               }
 
               @Override
+              public boolean mouseDragged(Click click, double offsetX, double offsetY) {
+                  if (distanceSlider.isDragging()) {
+                      distanceSlider.update(lastMouseX);
+                      return true;
+                  }
+                  return super.mouseDragged(click, offsetX, offsetY);
+              }
+
+              @Override
+              public boolean mouseReleased(Click click) {
+                  if (distanceSlider.isDragging()) {
+                      distanceSlider.release();
+                      HitboxConfig.save();
+                      return true;
+                  }
+                  return super.mouseReleased(click);
+              }
+
+              @Override
               public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
+                  int step = verticalAmount > 0 ? -1 : 1;
+                  if (lastMouseX < sideLeft + SIDE_W + 4) {
+                      presetScroll += step;
+                      rebuildPresetRows();
+                      return true;
+                  }
                   if (mouseY >= listTop && mouseY < listBottom) {
-                      int step = verticalAmount > 0 ? -1 : 1;
                       firstRow = MathHelper.clamp(firstRow + step * 2, 0, maxFirstRow());
                       return true;
                   }
@@ -1870,6 +2314,199 @@ jobs:
           }
           HB_EOF
           mkdir -p src/main/java/com/hitboxcustomizer/gui
+          cat > src/main/java/com/hitboxcustomizer/gui/PlayerListScreen.java <<'HB_EOF'
+          package com.hitboxcustomizer.gui;
+
+          import com.hitboxcustomizer.config.HitboxConfig;
+          import net.minecraft.client.gui.Click;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.widget.TextFieldWidget;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.math.MathHelper;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /** Add usernames of players who get their own hitbox settings. */
+          public class PlayerListScreen extends Screen {
+              // Mouse position from the last frame, in the same units the buttons are drawn in.
+              private double lastMouseX;
+              private double lastMouseY;
+              private static final int PW = 320;
+              private static final int PH = 236;
+              private static final int ROW_H = 22;
+              private static final int ROWS = 6;
+
+              private final Screen parent;
+              private final List<UiButton> buttons = new ArrayList<>();
+              private TextFieldWidget nameField;
+              private int firstRow = 0;
+              private String status = "";
+              private long statusUntil = 0;
+
+              public PlayerListScreen(Screen parent) {
+                  super(Text.literal("Custom players"));
+                  this.parent = parent;
+              }
+
+              private int px() {
+                  return (this.width - PW) / 2;
+              }
+
+              private int py() {
+                  return (this.height - PH) / 2;
+              }
+
+              private int listTop() {
+                  return py() + 68;
+              }
+
+              @Override
+              protected void init() {
+                  buttons.clear();
+                  int x = px() + 14;
+                  int w = PW - 28;
+
+                  nameField = new TextFieldWidget(this.textRenderer, x, py() + 40, w - 70, 18, Text.literal("Username"));
+                  nameField.setPlaceholder(Text.literal("Minecraft username..."));
+                  nameField.setMaxLength(16);
+                  addDrawableChild(nameField);
+                  setInitialFocus(nameField);
+
+                  buttons.add(new UiButton(x + w - 64, py() + 40, 64, 18, () -> "Add", this::addPlayer));
+                  buttons.add(new UiButton(px() + (PW - 100) / 2, py() + PH - 26, 100, 18, () -> "Back", this::close));
+              }
+
+              private void addPlayer() {
+                  String name = nameField.getText().trim();
+                  HitboxConfig cfg = HitboxConfig.get();
+                  if (name.isEmpty()) {
+                      setStatus("Type a username first.");
+                  } else if (cfg.customPlayerKey(name) != null) {
+                      setStatus(name + " is already in the list.");
+                  } else if (cfg.addCustomPlayer(name)) {
+                      HitboxConfig.save();
+                      nameField.setText("");
+                      setStatus("Added " + name + ". Click it to edit.");
+                  } else {
+                      setStatus("The list is full.");
+                  }
+              }
+
+              private void setStatus(String text) {
+                  status = text;
+                  statusUntil = System.currentTimeMillis() + 4000;
+              }
+
+              private int maxFirstRow() {
+                  return Math.max(0, HitboxConfig.get().customPlayers.size() - ROWS);
+              }
+
+              @Override
+              public void render(DrawContext g, int mouseX, int mouseY, float delta) {
+                  lastMouseX = mouseX;
+                  lastMouseY = mouseY;
+                  HitboxConfig cfg = HitboxConfig.get();
+                  g.fill(0, 0, this.width, this.height, Theme.DIM_BG);
+
+                  int px = px();
+                  int py = py();
+                  g.fill(px, py, px + PW, py + PH, Theme.PANEL);
+                  g.drawStrokedRectangle(px, py, PW, PH, Theme.BORDER);
+                  g.drawText(this.textRenderer, this.title, px + 14, py + 10, Theme.TEXT, false);
+                  g.drawText(this.textRenderer, "Each player you add gets their own hitbox menu.", px + 14, py + 24, Theme.DIM, false);
+
+                  firstRow = MathHelper.clamp(firstRow, 0, maxFirstRow());
+                  int top = listTop();
+                  g.fill(px + 14, top, px + PW - 14, top + ROWS * ROW_H, Theme.CARD);
+                  g.drawStrokedRectangle(px + 14, top, PW - 28, ROWS * ROW_H, Theme.BORDER);
+
+                  List<String> names = cfg.customPlayers;
+                  if (names.isEmpty()) {
+                      g.drawText(this.textRenderer, "No custom players yet.", px + 24, top + 8, Theme.DIM, false);
+                  }
+                  for (int i = 0; i < ROWS; i++) {
+                      int index = firstRow + i;
+                      if (index >= names.size()) {
+                          break;
+                      }
+                      String name = names.get(index);
+                      int y = top + i * ROW_H;
+                      boolean rowHover = lastMouseX >= px + 14 && lastMouseX < px + PW - 40 && lastMouseY >= y && lastMouseY < y + ROW_H;
+                      if (rowHover) {
+                          g.fill(px + 15, y + 1, px + PW - 15, y + ROW_H - 1, Theme.CARD_HOVER);
+                      }
+                      g.drawText(this.textRenderer, name, px + 24, y + 7, Theme.TEXT, false);
+                      boolean xHover = lastMouseX >= px + PW - 38 && lastMouseX < px + PW - 20 && lastMouseY >= y + 2 && lastMouseY < y + 20;
+                      g.fill(px + PW - 38, y + 2, px + PW - 20, y + 20, xHover ? Theme.BAD : Theme.PANEL);
+                      g.drawStrokedRectangle(px + PW - 38, y + 2, 18, 18, Theme.BORDER);
+                      g.drawText(this.textRenderer, "x", px + PW - 32, y + 7, Theme.TEXT, false);
+                  }
+
+                  if (System.currentTimeMillis() < statusUntil) {
+                      g.drawText(this.textRenderer, status, px + 14, top + ROWS * ROW_H + 6, Theme.DIM, false);
+                  }
+
+                  super.render(g, mouseX, mouseY, delta);
+                  for (UiButton b : buttons) {
+                      b.draw(g, this.textRenderer, mouseX, mouseY);
+                  }
+              }
+
+              @Override
+              public boolean mouseClicked(Click click, boolean doubled) {
+                  if (click.button() != 0) {
+                      return super.mouseClicked(click, doubled);
+                  }
+                  double mx = lastMouseX;
+                  double my = lastMouseY;
+                  for (UiButton b : buttons) {
+                      if (b.contains(mx, my)) {
+                          b.click();
+                          return true;
+                      }
+                  }
+
+                  HitboxConfig cfg = HitboxConfig.get();
+                  int top = listTop();
+                  int px = px();
+                  if (mx >= px + 14 && mx < px + PW - 14 && my >= top && my < top + ROWS * ROW_H) {
+                      int row = (int) ((my - top) / ROW_H);
+                      int index = firstRow + row;
+                      if (index < cfg.customPlayers.size()) {
+                          String name = cfg.customPlayers.get(index);
+                          if (mx >= px + PW - 38 && mx < px + PW - 20) {
+                              cfg.removeCustomPlayer(name);
+                              HitboxConfig.save();
+                          } else if (mx < px + PW - 40) {
+                              this.client.setScreen(new EntityEditScreen(this, HitboxConfig.playerKeyFor(name), name));
+                          }
+                          return true;
+                      }
+                  }
+                  return super.mouseClicked(click, doubled);
+              }
+
+              @Override
+              public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
+                  int step = verticalAmount > 0 ? -1 : 1;
+                  firstRow = MathHelper.clamp(firstRow + step, 0, maxFirstRow());
+                  return true;
+              }
+
+              @Override
+              public void removed() {
+                  HitboxConfig.save();
+              }
+
+              @Override
+              public void close() {
+                  this.client.setScreen(parent);
+              }
+          }
+          HB_EOF
+          mkdir -p src/main/java/com/hitboxcustomizer/gui
           cat > src/main/java/com/hitboxcustomizer/gui/Theme.java <<'HB_EOF'
           package com.hitboxcustomizer.gui;
 
@@ -1878,6 +2515,7 @@ jobs:
               static final int PANEL = 0xFF141A24;
               static final int CARD = 0xFF1B2330;
               static final int CARD_HOVER = 0xFF27324A;
+              static final int SELECTED = 0xFF1F3B33;
               static final int BORDER = 0xFF2C3A52;
               static final int ACCENT = 0xFF4ADE9C;
               static final int TEXT = 0xFFEAF2FB;
@@ -1910,6 +2548,7 @@ jobs:
               private final Runnable action;
               private IntSupplier swatch;
               private BooleanSupplier checkbox;
+              private BooleanSupplier active;
 
               UiButton(int x, int y, int w, int h, Supplier<String> label, Runnable action) {
                   this.x = x;
@@ -1930,6 +2569,12 @@ jobs:
                   return this;
               }
 
+              /** Draws the button highlighted while the supplier returns true (used for the selected preset). */
+              UiButton withActive(BooleanSupplier active) {
+                  this.active = active;
+                  return this;
+              }
+
               boolean contains(double mx, double my) {
                   return mx >= x && mx < x + w && my >= y && my < y + h;
               }
@@ -1940,20 +2585,21 @@ jobs:
 
               void draw(DrawContext g, TextRenderer font, int mx, int my) {
                   boolean hovered = contains(mx, my);
-                  g.fill(x, y, x + w, y + h, hovered ? Theme.CARD_HOVER : Theme.CARD);
-                  g.drawStrokedRectangle(x, y, w, h, hovered ? Theme.ACCENT : Theme.BORDER);
+                  boolean selected = active != null && active.getAsBoolean();
+                  g.fill(x, y, x + w, y + h, selected ? Theme.SELECTED : hovered ? Theme.CARD_HOVER : Theme.CARD);
+                  g.drawStrokedRectangle(x, y, w, h, selected || hovered ? Theme.ACCENT : Theme.BORDER);
 
-                  String text = label.get();
+                  int iconW = swatch != null || checkbox != null ? 14 : 0;
+                  String text = fit(font, label.get(), w - iconW - 6);
                   int textW = font.getWidth(text);
-                  int swatchW = swatch != null || checkbox != null ? 14 : 0;
-                  int startX = x + (w - (textW + swatchW)) / 2;
+                  int startX = x + (w - (textW + iconW)) / 2;
                   int textY = y + (h - 8) / 2;
 
                   if (swatch != null) {
                       int sy = y + (h - 10) / 2;
                       g.fill(startX, sy, startX + 10, sy + 10, 0xFF000000 | swatch.getAsInt());
                       g.drawStrokedRectangle(startX, sy, 10, 10, 0x80FFFFFF);
-                      startX += swatchW;
+                      startX += iconW;
                   }
                   if (checkbox != null) {
                       int cy = y + (h - 10) / 2;
@@ -1963,9 +2609,99 @@ jobs:
                       if (on) {
                           g.fill(startX + 2, cy + 2, startX + 8, cy + 8, Theme.ACCENT);
                       }
-                      startX += swatchW;
+                      startX += iconW;
                   }
                   g.drawText(font, text, startX, textY, Theme.TEXT, false);
+              }
+
+              /** Shortens text with ".." so it fits in the given pixel width. */
+              static String fit(TextRenderer font, String text, int maxWidth) {
+                  if (font.getWidth(text) <= maxWidth) {
+                      return text;
+                  }
+                  String cut = text;
+                  while (cut.length() > 1 && font.getWidth(cut + "..") > maxWidth) {
+                      cut = cut.substring(0, cut.length() - 1);
+                  }
+                  return cut + "..";
+              }
+          }
+          HB_EOF
+          mkdir -p src/main/java/com/hitboxcustomizer/gui
+          cat > src/main/java/com/hitboxcustomizer/gui/UiSlider.java <<'HB_EOF'
+          package com.hitboxcustomizer.gui;
+
+          import net.minecraft.client.font.TextRenderer;
+          import net.minecraft.client.gui.DrawContext;
+
+          import java.util.function.IntConsumer;
+          import java.util.function.IntFunction;
+          import java.util.function.IntSupplier;
+
+          /** Horizontal slider that picks a whole number between min and max. */
+          final class UiSlider {
+              final int x;
+              final int y;
+              final int w;
+              final int h;
+              private final int min;
+              private final int max;
+              private final IntSupplier value;
+              private final IntConsumer setter;
+              private final IntFunction<String> label;
+              private boolean dragging;
+
+              UiSlider(int x, int y, int w, int h, int min, int max, IntSupplier value, IntConsumer setter,
+                       IntFunction<String> label) {
+                  this.x = x;
+                  this.y = y;
+                  this.w = w;
+                  this.h = h;
+                  this.min = min;
+                  this.max = max;
+                  this.value = value;
+                  this.setter = setter;
+                  this.label = label;
+              }
+
+              boolean contains(double mx, double my) {
+                  return mx >= x && mx < x + w && my >= y && my < y + h;
+              }
+
+              boolean isDragging() {
+                  return dragging;
+              }
+
+              void press(double mx) {
+                  dragging = true;
+                  update(mx);
+              }
+
+              void release() {
+                  dragging = false;
+              }
+
+              void update(double mx) {
+                  double t = (mx - (x + 4)) / (double) (w - 8);
+                  t = Math.max(0.0, Math.min(1.0, t));
+                  setter.accept(min + (int) Math.round(t * (max - min)));
+              }
+
+              void draw(DrawContext g, TextRenderer font, int mx, int my) {
+                  boolean hovered = contains(mx, my) || dragging;
+                  g.fill(x, y, x + w, y + h, Theme.CARD);
+                  g.drawStrokedRectangle(x, y, w, h, hovered ? Theme.ACCENT : Theme.BORDER);
+
+                  double t = (value.getAsInt() - min) / (double) (max - min);
+                  int filled = (int) Math.round(t * (w - 8));
+                  int ty = y + h - 6;
+                  g.fill(x + 4, ty, x + 4 + filled, ty + 2, Theme.ACCENT);
+                  g.fill(x + 4 + filled, ty, x + w - 4, ty + 2, Theme.BORDER);
+                  int hx = x + 4 + filled;
+                  g.fill(hx - 2, ty - 3, hx + 2, ty + 5, 0xFFFFFFFF);
+
+                  String text = label.apply(value.getAsInt());
+                  g.drawText(font, text, x + (w - font.getWidth(text)) / 2, y + 2, Theme.TEXT, false);
               }
           }
           HB_EOF
@@ -2029,7 +2765,17 @@ jobs:
           {
             "key.category.hitboxcustomizer.main": "Hitbox Customizer",
             "key.hitboxcustomizer.open_menu": "Open Hitbox Menu",
-            "key.hitboxcustomizer.toggle_hitboxes": "Toggle Hitboxes"
+            "key.hitboxcustomizer.toggle_hitboxes": "Toggle Hitboxes",
+            "key.hitboxcustomizer.preset_1": "Switch to preset hotkey 1",
+            "key.hitboxcustomizer.preset_2": "Switch to preset hotkey 2",
+            "key.hitboxcustomizer.preset_3": "Switch to preset hotkey 3",
+            "key.hitboxcustomizer.preset_4": "Switch to preset hotkey 4",
+            "key.hitboxcustomizer.preset_5": "Switch to preset hotkey 5",
+            "key.hitboxcustomizer.preset_6": "Switch to preset hotkey 6",
+            "key.hitboxcustomizer.preset_7": "Switch to preset hotkey 7",
+            "key.hitboxcustomizer.preset_8": "Switch to preset hotkey 8",
+            "key.hitboxcustomizer.preset_9": "Switch to preset hotkey 9",
+            "key.hitboxcustomizer.preset_10": "Switch to preset hotkey 10"
           }
           HB_EOF
           mkdir -p src/main/resources
