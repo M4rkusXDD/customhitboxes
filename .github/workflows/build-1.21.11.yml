@@ -43,6 +43,7 @@ jobs:
           }
 
           repositories {
+              maven { url = 'https://maven-central.storage-download.googleapis.com/maven2/' }
               maven { url "https://maven.terraformersmc.com/releases/" }
           }
 
@@ -97,6 +98,7 @@ jobs:
                       name = 'Fabric'
                       url = 'https://maven.fabricmc.net/'
                   }
+                  maven { url = 'https://maven-central.storage-download.googleapis.com/maven2/' }
                   mavenCentral()
                   gradlePluginPortal()
               }
@@ -2873,7 +2875,14 @@ jobs:
 
       - name: Build jar
         working-directory: mod
-        run: gradle build --no-daemon
+        run: |
+          # Maven Central sometimes answers 429 (too many requests) on shared runners, so retry.
+          for attempt in 1 2 3 4; do
+            gradle build --no-daemon && exit 0
+            echo "Build attempt $attempt failed, retrying in 45 seconds..."
+            sleep 45
+          done
+          exit 1
 
       - name: Upload jar
         uses: actions/upload-artifact@v4
